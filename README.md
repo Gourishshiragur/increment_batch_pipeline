@@ -40,6 +40,8 @@ Test data: synthetic mining telemetry, generated via `data/generate_snapshots.py
 |---|---|---|---|---|
 | 3 | 1,959,120 | 134,783 | 1,824,337 | **93.12%** |
 
+*Reduction = 1 - (new + changed) / rows in the Bronze file for that snapshot. Rows quarantined at the Silver data-quality gate are in the denominator, so they count as not processed.*
+
 **This table currently has one confirmed, validated data point (day 3), produced by running
 `notebooks/04_validation.py` end-to-end against the real Delta tables and cross-checked
 against the control, audit, and reconciliation tables** — not estimated, not simulated.
@@ -74,7 +76,7 @@ python3 data/generate_snapshots.py     # regenerate the daily CSVs
 * **PySpark** — distributed data processing with Delta Lake
 * **Delta Lake** — ACID transactions, time travel, and MERGE operations
 * **Unity Catalog** — centralized governance with managed tables and volumes
-* **Incremental Processing** — 93% reduction in data reprocessing through change detection
+* **Incremental Processing** — 93.12% reduction in rows processed on the validated day-3 snapshot (synthetic data), via field-by-field change detection
 * **Delta MERGE** — idempotent upserts for reliable incremental updates
 * **Bronze/Silver/Gold Architecture** — medallion lakehouse pattern
 * **Enterprise Audit Framework** — comprehensive logging and lineage tracking
@@ -95,7 +97,7 @@ python3 data/generate_snapshots.py     # regenerate the daily CSVs
 1. **Landing Zone** — Daily CSV snapshots arrive in Unity Catalog Volume
 2. **Enterprise Framework** — Control tables, audit logging, metrics collection
 3. **Bronze Layer** — Raw ingestion with schema validation and metadata
-4. **Silver Layer** — Incremental MERGE with change detection (93% reduction)
+4. **Silver Layer** — Incremental MERGE with change detection (93.12% reduction on the validated day-3 snapshot)
 5. **Gold Layer** — Business KPIs and aggregated metrics
 6. **Validation** — Row conservation, reconciliation, and data quality checks
 7. **Dashboards** — Real-time monitoring and executive reporting
@@ -130,10 +132,10 @@ python3 data/generate_snapshots.py     # regenerate the daily CSVs
 
 ![Silver MERGE Output](docs/images/silver_merge_output.png)
 
-*Delta MERGE upsert with change classification: NEW (inserts), CHANGED (updates), UNCHANGED (skipped). Only changed rows are processed, achieving 93% reduction.*
+*Delta MERGE upsert with change classification: NEW (inserts), CHANGED (updates), UNCHANGED (skipped). Only changed rows are processed (93.12% reduction on the validated day-3 snapshot).*
 
 **Features:**
-* Hash-based change detection on business fields
+* Field-by-field, null-safe change detection against the current Silver state, joined on `reading_id`, comparing only the tracked business fields (`fuel_level`, `payload_weight_t`, `fault_code`). No row hash is used
 * Delta MERGE upsert on `reading_id`
 * Row classification: NEW, CHANGED, UNCHANGED
 * Quarantine table for data quality failures
@@ -151,7 +153,8 @@ python3 data/generate_snapshots.py     # regenerate the daily CSVs
 * Customer and machine-level aggregation
 * Daily trend analysis
 * Enterprise metrics and KPIs
-* Idempotent Delta MERGE (not blind overwrite)
+* Full recompute from the Silver current-state table, written as an overwrite (safe to rerun because Silver is the source of truth)
+* Refuses to overwrite Gold if the aggregation returns 0 rows
 
 ---
 
@@ -259,6 +262,13 @@ this project currently has configured or tested. Databricks Jobs (used for the n
 above) is the primary, actually-verified orchestration mechanism for this project. See
 `adf/README.md` for what would need to be true before this could be deployed for real.
 
+**Known gaps in the ADF reference files (not yet fixed):**
+
+* The tumbling-window trigger passes `snapshot_day` as a date (`yyyy-MM-dd`), but the notebooks expect a day number (for example `0`) or `auto`. Use `auto`, or map the date to a day index, before deploying.
+* `databricks_linked_service.json` leaves the new-cluster, existing-cluster and instance-pool fields null. One of them must be set for the activities to run.
+* `failure_alert_webhook.json` is a standalone template and is not yet wired to the main pipeline with a `Failed` dependency.
+* Activity retries are 0; only the trigger retries (2 times, 15-minute interval).
+
 ---
 
 ## Databricks SQL Dashboards
@@ -269,7 +279,7 @@ Two production-grade Lakeview dashboards provide real-time monitoring and execut
 
 ![Executive KPI Dashboard](docs/images/executive_kpi_dashboard.png)
 
-*Executive-level metrics: 93% data reduction rate, row conservation status, reconciliation summary, daily processing trends, and SLA tracking. Real-time visibility into pipeline health and efficiency.*
+*Executive-level metrics: data reduction rate (93.12% on the validated day-3 snapshot), row conservation status, reconciliation summary, daily processing trends, and SLA tracking. Real-time visibility into pipeline health and efficiency.*
 
 ---
 
@@ -296,7 +306,7 @@ every reading regardless of whether anything business-meaningful changed — tha
 `fuel_level`/`payload_weight_t`/`fault_code` fixed that; the fix is a good example of a
 metric that looked plausible but needed a real data check to catch it being wrong.
 
-**Why Delta MERGE rather than overwrite?**
+**Why Delta MERGE rather than overwrite (in Silver)?**
 Full overwrite would lose the history of corrections. MERGE upserts the correction while
 preserving audit history and avoids reprocessing anything that hasn't changed.
 
@@ -304,6 +314,19 @@ preserving audit history and avoids reprocessing anything that hasn't changed.
 Without it, every stage's "has this already been processed?" check could match a *different*
 stage's row for the same file (e.g. Silver seeing Bronze's SUCCESS row and skipping itself
 before ever running) — a real bug this project hit and fixed, not a hypothetical one.
+
+---
+
+## Known limitations
+
+These are deliberate scope limits or open items, listed so they are not a surprise in review:
+
+* **No delete handling.** Change detection finds NEW and CHANGED rows only. A `reading_id` that disappears from a later snapshot stays in Silver.
+* **Broadcast join on prior state.** `silver_change_detection` forces `F.broadcast` on the current Silver keys and tracked fields. That is fine at the current synthetic volume but will not scale; remove the hint (let AQE decide) or pre-filter to incoming `reading_id`s.
+* **Duplicate `reading_id` inside one file.** The data-quality gate keeps the row with the latest `_ingestion_ts`, but that value is identical for every row in one batch, so the tie-break between duplicates is not deterministic.
+* **Shared `run_id` across stages.** The control-table status update matches on `pipeline_name` and `run_id` only. If an orchestrator passes one `run_id` to all stages, one stage's update can touch another stage's row. Idempotency checks themselves are scoped by `stage`.
+* **Reduction metric denominator** includes quarantined rows (see Measured results).
+* **Validation coverage.** Only snapshot day 3 has a validated, reproducible result so far.
 
 ---
 
